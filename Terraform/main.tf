@@ -1,112 +1,190 @@
-pipeline {
-    agent any
+provider "aws" {
+  profile = "default"
+  region  = "us-east-1"
+}
 
-    stages {
+# ------------------------- KEY PAIR -------------------------
+resource "aws_key_pair" "key_pair" {
+  key_name   = "MyKey"
+  public_key = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQCm5MZYVl/NBAY8J/Y1pktCqatT05LvfpnNgmgfNr6quu9bUW5hK5kLuK21toOJMvpjqtgD6d8uYdXn46zV2tbpxBRVSj/gQywJ2b0CGZmHVugibJ2eoY7L6198n+crzzxZ8PPozdSE6pjJ9qS+ltSv0Et/H8/Cs9FbQyiTn3OYGcpMTkdjmlh4YOrjoYl2/jhXLgI7v+dkKA1x86sWmRS+4924VGQ5ibOk1HYFIkneZgNrH0rykuHndp/L+6j1bScDd4fEwWCkfZ22zRqH/iDRUXIniXeg/ms0O0htHtUw05gNEk5KOe9Q7S8RgRxyloPJdBXTbBWaNGpIzh0votGL"
+}
+# ------------------------- VPC -------------------------
+resource "aws_vpc" "prod" {
+  cidr_block           = "172.20.0.0/16"
+  enable_dns_hostnames = true
 
-        stage('Checkout Code') {
-            steps {
-                echo 'Checking out source code'
-                git branch: 'main',
-                    url: 'https://github.com/karthikpatelmarkhale/End-to-End_CI-CD_Automation_and_Kubernetes_Deployment_Using_Ansible.git'
-            }
-        }
+  tags = { Name = "prod" }
+}
 
-        stage('Build Jar') {
-            steps {
-                echo 'Running Maven build'
-                sh 'cd Application && mvn clean package'
-            }
-        }
+# ------------------------- SUBNET -------------------------
+resource "aws_subnet" "public_subnet" {
+  vpc_id                  = aws_vpc.prod.id
+  cidr_block              = "172.20.10.0/24"
+  availability_zone       = "us-east-1a"
+  map_public_ip_on_launch = true
 
-        stage('Sonar Scan') {
-            steps {
-                echo 'Running SonarQube scan'
+  tags = { Name = "public-subnet" }
+}
 
-                withCredentials([string(credentialsId: 'sonar-token', variable: 'SONAR_TOKEN')]) {
-                    sh '''
-                        cd Application
-                        mvn clean verify org.sonarsource.scanner.maven:sonar-maven-plugin:sonar \
-                          -Dsonar.host.url=http://44.195.25.168:9000 \
-                          -Dsonar.token=$SONAR_TOKEN
-                    '''
-                }
-            }
-        }
+# ------------------------- INTERNET GATEWAY -------------------------
+resource "aws_internet_gateway" "igw" {
+  vpc_id = aws_vpc.prod.id
 
-        stage('Build Docker Image') {
-            steps {
-                echo 'Building Docker Image'
-                sh '''
-                    cd Application
-                    docker build -t karthikpatelmarkhale/k8s:${BUILD_NUMBER} -f Dockerfile .
-                '''
-            }
-        }
+  tags = { Name = "prod-igw" }
+}
 
-        stage('Docker Image Scan') {
-            steps {
-                echo 'Scanning Docker Image using Trivy'
+# ------------------------- ROUTE TABLE -------------------------
+resource "aws_route_table" "public_rt" {
+  vpc_id = aws_vpc.prod.id
 
-                sh '''
-                    trivy --version
-                    docker images | grep karthikpatelmarkhale/k8s
+  route {
+    cidr_block = "0.0.0.0/0"
+    gateway_id = aws_internet_gateway.igw.id
+  }
 
-                    trivy image --timeout 2m --no-progress \
-                    karthikpatelmarkhale/k8s:${BUILD_NUMBER}
-                '''
-            }
-        }
+  tags = { Name = "public-route-table" }
+}
 
-        stage('Push Image to DockerHub') {
-            steps {
-                withCredentials([string(credentialsId: 'dockerhub', variable: 'DOCKERHUB_TOKEN')]) {
-                    sh '''
-                        echo "$DOCKERHUB_TOKEN" | docker login \
-                        -u karthikpatelmarkhale --password-stdin
+# ------------------------- ROUTE TABLE ASSOCIATION -------------------------
+resource "aws_route_table_association" "public_rt_assoc" {
+  subnet_id      = aws_subnet.public_subnet.id
+  route_table_id = aws_route_table.public_rt.id
+}
 
-                        docker push karthikpatelmarkhale/k8s:${BUILD_NUMBER}
-                    '''
-                }
-            }
-        }
+# ------------------------- SECURITY GROUP - JENKINS -------------------------
+resource "aws_security_group" "jenkins_sg" {
+  name        = "jenkins-sg"
+  vpc_id      = aws_vpc.prod.id
+  description = "SG for Jenkins Server"
 
-        stage('Update Kubernetes Deployment Manifest File') {
-            environment {
-                GIT_REPO_NAME = 'End-to-End_CI-CD_Automation_and_Kubernetes_Deployment_Using_Ansible'
-                GIT_USER_NAME = 'karthikpatelmarkhale'
-            }
+  ingress {
+    description = "Jenkins HTTP"
+    from_port   = 8080
+    to_port     = 8080
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
 
-            steps {
-                withCredentials([string(credentialsId: 'github', variable: 'GITHUB_TOKEN')]) {
-                    sh '''
-                        git config user.email "karthikpatelmarkhale@gmail.com"
-                        git config user.name "Karthik Patel"
+  ingress {
+    description = "Ping"
+    from_port   = -1
+    to_port     = -1
+    protocol    = "icmp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
 
-                        sed -i "s|k8s:.*|k8s:${BUILD_NUMBER}|g" Ansible/k8s_deployment.yaml
+  ingress {
+    description = "SonarQube HTTP"
+    from_port   = 9000
+    to_port     = 9000
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
 
-                        git add Ansible/k8s_deployment.yaml
 
-                        if ! git diff --cached --quiet; then
-                            git commit -m "Update deployment image tag to version ${BUILD_NUMBER}"
-                            git push https://${GITHUB_TOKEN}@github.com/${GIT_USER_NAME}/${GIT_REPO_NAME} HEAD:main
-                        else
-                            echo "No manifest changes to commit"
-                        fi
-                    '''
-                }
-            }
-        }
+  ingress {
+    description = "SSH"
+    from_port   = 22
+    to_port     = 22
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
 
-        stage('K8s Deployment using Ansible') {
-            steps {
-                ansiblePlaybook(
-                    credentialsId: 'ssh',
-                    disableHostKeyChecking: true,
-                    installation: 'ansible',
-                    inventory: '/etc/ansible/inventory',
-                    playbook: 'Ansible/ansible_k8s_deploy_playbook.yaml'
-                )
-            }
-        }
-    }
+  egress {
+    description = "Allow all outbound"
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  tags = { Name = "jenkins-sg" }
+}
+
+# ------------------------- SECURITY GROUP - MyApp -------------------------
+resource "aws_security_group" "myapp_sg" {
+  name        = "myapp-sg"
+  vpc_id      = aws_vpc.prod.id
+  description = "MyApp SG"
+
+  ingress {
+    description = "MyApp Port"
+    from_port   = 8080
+    to_port     = 8080
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  ingress {
+    description = "SSH"
+    from_port   = 22
+    to_port     = 22
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  ingress {
+    description = "All Inbound"
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  egress {
+    description = "Allow all outbound"
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  tags = { Name = "myapp-sg" }
+}
+
+# ------------------------- JENKINS INSTANCE -------------------------
+resource "aws_instance" "jenkins" {
+  ami                    = "ami-077b05da33b42e8ba"
+  instance_type          = "t2.xlarge"
+  subnet_id              = aws_subnet.public_subnet.id
+  key_name               = aws_key_pair.key_pair.key_name
+  vpc_security_group_ids = [aws_security_group.jenkins_sg.id]
+
+  connection {
+    type        = "ssh"
+    host        = self.public_ip
+    user        = "ec2-user"
+    private_key = file(pathexpand("~/Downloads/keys/Jenkins.pem"))
+  }
+
+  provisioner "remote-exec" {
+    inline = [
+      "sudo yum update -y",
+      "sudo yum install java-21-amazon-corretto -y",
+      "sudo wget -O /etc/yum.repos.d/jenkins.repo https://pkg.jenkins.io/redhat-stable/jenkins.repo",
+      "sudo rpm --import https://pkg.jenkins.io/redhat-stable/jenkins.io-2023.key",
+      "sudo yum install jenkins -y",
+      "sudo systemctl enable jenkins && sudo systemctl start jenkins",
+      "sudo yum install wget git maven ansible docker -y",
+      "sudo systemctl enable docker && sudo systemctl start docker",
+      "sudo usermod -aG docker ec2-user",
+      "sudo usermod -aG docker jenkins",
+      "sudo chmod 666 /var/run/docker.sock",
+      "sudo docker run -d --name sonarct -p 9000:9000 sonarqube",
+      "sudo rpm -ivh https://github.com/aquasecurity/trivy/releases/download/v0.18.3/trivy_0.18.3_Linux-64bit.rpm"
+    ]
+  }
+
+  tags = { Name = "Jenkins-From-Terraform" }
+}
+
+# ------------------------- MyApp INSTANCE -------------------------
+resource "aws_instance" "myapp" {
+  ami                    = "ami-077b05da33b42e8ba"
+  instance_type          = "t2.xlarge"
+  subnet_id              = aws_subnet.public_subnet.id
+  key_name               = aws_key_pair.key_pair.key_name
+  vpc_security_group_ids = [aws_security_group.myapp_sg.id]
+
+  tags = { Name = "MyApp-From-Terraform" }
 }
